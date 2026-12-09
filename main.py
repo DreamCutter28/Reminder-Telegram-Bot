@@ -1213,7 +1213,8 @@ async def forward_to_admin(message: Message, state: FSMContext):
     _, _, show_notifications = get_admin_settings(admin_id)
     if not show_notifications: return await message.answer(f"{EMOJI['success']} Сообщение отправлено")
     try:
-        txt = f"{EMOJI['chat']} <b>Сообщение от пользователя</b>\nID: {message.from_user.id}\n\n"
+        user_info = format_user_info(message.from_user.id, message.from_user.full_name, message.from_user.username)
+        txt = f"{EMOJI['chat']} <b>Сообщение от пользователя</b>\n{user_info}\n\n"
         if message.text: await bot.send_message(admin_id, txt + escape_html(message.text), parse_mode='HTML')
         else: await bot.send_message(admin_id, txt + "[Медиафайл]", parse_mode='HTML')
         await message.answer(f"{EMOJI['success']} Доставлено")
@@ -1271,9 +1272,20 @@ async def payment_confirmation(callback: CallbackQuery):
     conn.commit()
     conn.close()
     await callback.message.edit_reply_markup()
-    await callback.message.edit_text(callback.message.text + f"\n\n{EMOJI['success']} <b>Отправлено!</b>", parse_mode='HTML')
-    try: await bot.send_message(admin_id, f"{EMOJI['money']} <b>Новое подтверждение!</b>\nID: {user_id}", reply_markup=get_admin_payment_confirmation_keyboard(user_id), parse_mode='HTML')
-    except: pass
+    await callback.message.edit_text(callback.message.html_text + f"\n\n{EMOJI['success']} <b>Отправлено!</b>", parse_mode='HTML')
+    user_name = callback.from_user.full_name or "Без имени"
+    username = callback.from_user.username
+    admin_text = (
+        f"{EMOJI['money']} <b>Новое подтверждение!</b>\n"
+        f"{format_divider()}"
+        f"{format_user_info(user_id, user_name, username)}\n\n"
+        f"{EMOJI['calendar']} Дата: <b>{datetime.now().strftime('%d.%m.%Y')}</b>\n"
+        f"{EMOJI['clock']} Время: <b>{datetime.now().strftime('%H:%M')}</b>"
+    )
+    try:
+        await bot.send_message(admin_id, admin_text, reply_markup=get_admin_payment_confirmation_keyboard(user_id), parse_mode='HTML')
+    except Exception as e:
+        logging.error(f"Ошибка отправки уведомления админу {admin_id}: {e}")
     await callback.answer("Отправлено")
 
 @dp.callback_query(F.data.startswith("confirm_"))
@@ -1287,7 +1299,7 @@ async def confirm_payment(callback: CallbackQuery):
     cursor.execute("DELETE FROM pending_payments WHERE user_id=? AND admin_id=?", (user_id, callback.from_user.id))
     conn.commit()
     conn.close()
-    await callback.message.edit_text(callback.message.text + f"\n\n{EMOJI['success']} <b>ПОДТВЕРЖДЕН</b>", parse_mode='HTML')
+    await callback.message.edit_text(callback.message.html_text + f"\n\n{EMOJI['success']} <b>ПОДТВЕРЖДЕН</b>", parse_mode='HTML')
     try: await bot.send_message(user_id, f"{EMOJI['success']} <b>Платеж подтвержден!</b>", parse_mode='HTML')
     except: pass
     await callback.answer("Подтверждено")
@@ -1301,7 +1313,7 @@ async def reject_payment(callback: CallbackQuery):
     cursor.execute("DELETE FROM payments WHERE user_id=? AND admin_id=? AND confirmed=FALSE AND DATE(payment_date)=DATE('now')", (user_id, callback.from_user.id))
     conn.commit()
     conn.close()
-    await callback.message.edit_text(callback.message.text + f"\n\n{EMOJI['error']} <b>ОТКЛОНЕН</b>", parse_mode='HTML')
+    await callback.message.edit_text(callback.message.html_text + f"\n\n{EMOJI['error']} <b>ОТКЛОНЕН</b>", parse_mode='HTML')
     await callback.answer("Отклонено")
 
 @dp.callback_query(F.data.startswith("contact_admin_"))
@@ -1349,7 +1361,8 @@ async def handle_unknown_message(message: Message, state: FSMContext):
             try:
                 _, _, show_notifications = get_admin_settings(admin_id)
                 if show_notifications:
-                    txt = f"{EMOJI['chat']} <b>Сообщение от пользователя</b>\nID: {user_id}\n\n"
+                    user_info = format_user_info(user_id, message.from_user.full_name, message.from_user.username)
+                    txt = f"{EMOJI['chat']} <b>Сообщение от пользователя</b>\n{user_info}\n\n"
                     if message.text:
                         await bot.send_message(admin_id, txt + escape_html(message.text), parse_mode='HTML')
                     else:
