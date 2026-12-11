@@ -141,11 +141,14 @@ def get_quick_actions_keyboard() -> ReplyKeyboardMarkup:
     ], resize_keyboard=True)
 
 def get_user_actions_keyboard(user_id: int, is_admin: bool = False) -> InlineKeyboardMarkup:
-    buttons = [
+    buttons = []
+    if is_admin:
+        buttons.append([InlineKeyboardButton(text=f"{EMOJI['success']} Отметить оплату", callback_data=f"mark_paid_{user_id}")])
+    buttons.extend([
         [InlineKeyboardButton(text=f"{EMOJI['chat']} Начать чат", callback_data=f"start_chat_{user_id}")],
         [InlineKeyboardButton(text=f"{EMOJI['stats']} Статистика платежей", callback_data=f"user_payment_stats_{user_id}")],
         [InlineKeyboardButton(text=f"{EMOJI['settings']} Изменить настройки", callback_data=f"edit_user_settings_{user_id}")]
-    ]
+    ])
     if is_admin:
         buttons.append([InlineKeyboardButton(text=f"{EMOJI['calendar']} Задать оплату наперед", callback_data=f"advance_payment_{user_id}")])
         buttons.append([InlineKeyboardButton(text=f"{EMOJI['bell']} Отправить напоминание", callback_data=f"send_reminder_now_{user_id}")])
@@ -155,10 +158,19 @@ def get_user_actions_keyboard(user_id: int, is_admin: bool = False) -> InlineKey
 
 def get_edit_user_settings_keyboard(user_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Изменить имя (заметку)", callback_data=f"edit_custom_name_{user_id}")],
         [InlineKeyboardButton(text=f"{EMOJI['calendar']} Изменить день оплаты", callback_data=f"edit_day_{user_id}")],
         [InlineKeyboardButton(text=f"{EMOJI['clock']} Изменить время напоминания", callback_data=f"edit_time_{user_id}")],
         [InlineKeyboardButton(text=f"{EMOJI['chat']} Изменить текст сообщения", callback_data=f"edit_msg_{user_id}")],
         [InlineKeyboardButton(text=f"{EMOJI['back']} Назад к пользователю", callback_data=f"select_user_{user_id}")]
+    ])
+
+def get_mark_paid_confirm_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text=f"{EMOJI['success']} Да, оплачено", callback_data=f"mark_paid_confirm_{user_id}"),
+            InlineKeyboardButton(text=f"{EMOJI['cancel']} Отмена", callback_data=f"select_user_{user_id}")
+        ]
     ])
 
 def get_delete_user_confirm_keyboard(user_id: int) -> InlineKeyboardMarkup:

@@ -31,7 +31,8 @@ from keyboards import (
     get_user_actions_keyboard,
     get_edit_user_settings_keyboard,
     get_delete_user_confirm_keyboard,
-    get_user_stats_back_keyboard
+    get_user_stats_back_keyboard,
+    get_mark_paid_confirm_keyboard
 )
 
 load_dotenv()
@@ -64,6 +65,7 @@ class AdminStates(StatesGroup):
     waiting_edit_day = State()
     waiting_edit_time = State()
     waiting_edit_message = State()
+    waiting_edit_custom_name = State()
 
 class UserStates(StatesGroup):
     chatting_with_admin = State()
@@ -77,9 +79,16 @@ scheduler = AsyncIOScheduler()
 def escape_html(text: str) -> str:
     return html.escape(str(text))
 
-def format_user_info(user_id: int, user_name: str = None, username: str = None) -> str:
-    info = f"{EMOJI['user']} "
-    if user_name: info += f"<b>{escape_html(user_name)}</b> "
+def format_user_info(user_id: int, user_name: str = None, username: str = None, custom_name: str = None) -> str:
+    if custom_name:
+        if user_name and user_name != "Недоступен":
+            info = f'{EMOJI["user"]} <b>{escape_html(custom_name)}</b> (<a href="tg://user?id={user_id}">{escape_html(user_name)}</a>) '
+        else:
+            info = f'{EMOJI["user"]} <a href="tg://user?id={user_id}"><b>{escape_html(custom_name)}</b></a> '
+    elif user_name:
+        info = f'{EMOJI["user"]} <a href="tg://user?id={user_id}"><b>{escape_html(user_name)}</b></a> '
+    else:
+        info = f'{EMOJI["user"]} <a href="tg://user?id={user_id}"><b>Пользователь</b></a> '
     if username: info += f"(@{escape_html(username)}) "
     info += f"\n🆔 ID: <code>{user_id}</code>"
     return info
@@ -117,6 +126,7 @@ def init_db():
     conn.commit()
     for alter_sql in (
         "ALTER TABLE user_admin_links ADD COLUMN paid_until DATE",
+        "ALTER TABLE user_admin_links ADD COLUMN custom_name TEXT",
         "ALTER TABLE pending_payments ADD COLUMN admin_notified BOOLEAN DEFAULT FALSE",
         "ALTER TABLE pending_payments ADD COLUMN notified_at TIMESTAMP",
     ):
@@ -276,6 +286,86 @@ def get_payment_stats(admin_id: int, now: Optional[datetime] = None) -> Dict:
         'month_amount': month_amount,
     }
 
+def get_user_custom_name(user_id: int, admin_id: int) -> Optional[str]:
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT custom_name FROM user_admin_links WHERE user_id = ? AND admin_id = ?', (user_id, admin_id))
+    row = cursor.fetchone()
+    conn.close()
+    if row and row[0]:
+        val = str(row[0]).strip()
+        return val or None
+    return None
+
+def set_user_custom_name(user_id: int, admin_id: int, custom_name: Optional[str]) -> bool:
+    cleaned = custom_name.strip() if custom_name and custom_name.strip() else None
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('UPDATE user_admin_links SET custom_name = ? WHERE user_id = ? AND admin_id = ?', (cleaned, user_id, admin_id))
+    changed = cursor.rowcount > 0
+    conn.commit()
+    conn.close()
+    return changed
+
+def mark_user_paid_by_admin(user_id: int, admin_id: int, now: Optional[datetime] = None) -> str:
+    now = now or datetime.now()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT 1 FROM user_admin_links WHERE user_id = ? AND admin_id = ?', (user_id, admin_id))
+    if not cursor.fetchone():
+        conn.close()
+        return "not_linked"
+
+    cursor.execute(
+        'SELECT id FROM payments WHERE user_id = ? AND admin_id = ? AND confirmed = FALSE ORDER BY id DESC LIMIT 1',
+        (user_id, admin_id),
+    )
+    row = cursor.fetchone()
+    if row:
+        cursor.execute('UPDATE payments SET confirmed = TRUE WHERE id = ?', (row[0],))
+        result = "confirmed_existing"
+    else:
+        cursor.execute(
+            'INSERT INTO payments (user_id, admin_id, payment_date, confirmed) VALUES (?, ?, ?, TRUE)',
+            (user_id, admin_id, now.date().isoformat()),
+        )
+        result = "created_new"
+
+    cursor.execute('DELETE FROM pending_payments WHERE user_id = ? AND admin_id = ?', (user_id, admin_id))
+    conn.commit()
+    conn.close()
+    return result
+
+def get_user_payment_status_text(user_id: int, admin_id: int, paid_until: Optional[str], now: Optional[datetime] = None) -> str:
+    now = now or datetime.now()
+    today_str = now.date().isoformat()
+    month_start_str = now.date().replace(day=1).isoformat()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('SELECT 1 FROM payments WHERE user_id = ? AND admin_id = ? AND confirmed = FALSE LIMIT 1', (user_id, admin_id))
+    has_unconfirmed = cursor.fetchone() is not None
+    cursor.execute(
+        'SELECT 1 FROM payments WHERE user_id = ? AND admin_id = ? AND confirmed = TRUE AND SUBSTR(payment_date, 1, 10) >= ? LIMIT 1',
+        (user_id, admin_id, month_start_str),
+    )
+    paid_this_month = cursor.fetchone() is not None
+    conn.close()
+
+    if has_unconfirmed:
+        return f"{EMOJI['loading']} Ожидает подтверждения"
+    overdue_users = {uid for uid, _ in get_overdue_pending_payments(admin_id, now)}
+    if user_id in overdue_users:
+        return f"{EMOJI['alert']} Просрочен платёж"
+    if paid_until and str(paid_until)[:10] > today_str:
+        try:
+            pd = datetime.strptime(str(paid_until)[:10], "%Y-%m-%d").strftime("%d.%m.%Y")
+        except ValueError:
+            pd = str(paid_until)
+        return f"{EMOJI['money']} Оплачено наперёд до {pd}"
+    if paid_this_month:
+        return f"{EMOJI['success']} Оплачено в этом месяце"
+    return f"{EMOJI['error']} Не оплачено в этом месяце"
+
 def get_admin_settings(admin_id: int) -> tuple:
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -419,8 +509,9 @@ async def quick_chat_command(message: Message, state: FSMContext):
         except:
             user_name = "Недоступен"
             username = None
+        custom_name = get_user_custom_name(user_id, message.from_user.id)
         keyboard = get_back_keyboard()
-        text = (f"{EMOJI['chat']} <b>Чат с пользователем</b>\n\n{format_user_info(user_id, user_name, username)}\n\n{EMOJI['info']} Отправляйте сообщения, и они будут мгновенно переданы пользователю.\nИспользуйте кнопку '{EMOJI['back']} Назад' для завершения чата.")
+        text = (f"{EMOJI['chat']} <b>Чат с пользователем</b>\n\n{format_user_info(user_id, user_name, username, custom_name=custom_name)}\n\n{EMOJI['info']} Отправляйте сообщения, и они будут мгновенно переданы пользователю.\nИспользуйте кнопку '{EMOJI['back']} Назад' для завершения чата.")
         await message.answer(text, reply_markup=keyboard, parse_mode='HTML')
         admin_alias, _, _ = get_admin_settings(message.from_user.id)
         await bot.send_message(user_id, f"{EMOJI['admin']} <b>{escape_html(admin_alias)}</b> присоединился к чату", parse_mode='HTML')
@@ -520,7 +611,12 @@ async def chat_button(message: Message, state: FSMContext):
     await message.answer(f"{EMOJI['chat']} <b>Чат с {escape_html(admin_alias)}</b>\n{format_divider()}{EMOJI['success']} Соединение установлено!\n\nОтправляйте текст, фото, видео или документы.\nАдминистратор получит их мгновенно.\n\nИспользуйте кнопку '{EMOJI['back']} Назад' для завершения.", reply_markup=get_back_keyboard(), parse_mode='HTML')
     try:
         u = await bot.get_chat(user_id)
-        await bot.send_message(admin_id, f"{EMOJI['bell']} <b>Новый чат!</b>\n\n{format_user_info(user_id, u.full_name, u.username)}\n\n{EMOJI['chat']} Используйте:\n• Команду /chat_{user_id}\n• Или кнопку '{EMOJI['chat']} Активные чаты'", parse_mode='HTML')
+        u_name, u_uname = u.full_name, u.username
+    except:
+        u_name, u_uname = None, None
+    custom_name = get_user_custom_name(user_id, admin_id)
+    try:
+        await bot.send_message(admin_id, f"{EMOJI['bell']} <b>Новый чат!</b>\n\n{format_user_info(user_id, u_name, u_uname, custom_name=custom_name)}\n\n{EMOJI['chat']} Используйте:\n• Команду /chat_{user_id}\n• Или кнопку '{EMOJI['chat']} Активные чаты'", parse_mode='HTML')
     except: pass
 
 @dp.message(F.text == f"{EMOJI['back']} Назад")
@@ -532,9 +628,14 @@ async def back_button(message: Message, state: FSMContext):
         admin_id = data.get('admin_id')
         if admin_id:
             end_chat_session(user_id, admin_id)
+            custom_name = get_user_custom_name(user_id, admin_id)
             try:
                 u = await bot.get_chat(user_id)
-                await bot.send_message(admin_id, f"{EMOJI['info']} {escape_html(u.full_name)} завершил чат", parse_mode='HTML')
+                display = custom_name or u.full_name
+            except:
+                display = custom_name or f"ID {user_id}"
+            try:
+                await bot.send_message(admin_id, f"{EMOJI['info']} {escape_html(display)} завершил чат", parse_mode='HTML')
             except: pass
         await state.clear()
         await message.answer(f"{EMOJI['success']} Чат завершен.", reply_markup=get_mixed_keyboard(True) if is_admin(user_id) else get_user_keyboard())
@@ -560,16 +661,21 @@ async def admin_settings_button(message: Message):
 @dp.message(F.text == f"{EMOJI['chat']} Активные чаты")
 async def active_chats_button(message: Message):
     if not is_admin(message.from_user.id): return
-    active_chats = get_active_chats_for_admin(message.from_user.id)
+    admin_id = message.from_user.id
+    active_chats = get_active_chats_for_admin(admin_id)
     if not active_chats: return await message.answer(f"{EMOJI['info']} Нет активных чатов с пользователями.")
     text = f"{EMOJI['chat']} <b>Активные чаты:</b>\n{format_divider()}"
     buttons = []
     for i, user_id in enumerate(active_chats, 1):
+        custom_name = get_user_custom_name(user_id, admin_id)
         try:
             u = await bot.get_chat(user_id)
-            text += f"{i}. {format_user_info(user_id, u.full_name, u.username)}\n\n"
-            buttons.append([InlineKeyboardButton(text=f"{EMOJI['chat']} {u.full_name}", callback_data=f"start_chat_{user_id}")])
-        except: text += f"{i}. {EMOJI['user']} Недоступен (ID: <code>{user_id}</code>)\n\n"
+            u_name, u_uname = u.full_name, u.username
+        except:
+            u_name, u_uname = None, None
+        text += f"{i}. {format_user_info(user_id, u_name, u_uname, custom_name=custom_name)}\n\n"
+        btn_name = custom_name or u_name or f"ID {user_id}"
+        buttons.append([InlineKeyboardButton(text=f"{EMOJI['chat']} {btn_name}", callback_data=f"start_chat_{user_id}")])
     await message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode='HTML')
 
 @dp.message(F.text == f"{EMOJI['add']} Добавить пользователя")
@@ -597,21 +703,31 @@ async def render_users_list(admin_id: int, page: int = 0) -> Tuple[str, Optional
         except:
             name = "Недоступен"
             uname = None
-        cursor.execute("SELECT paid_until FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
+        cursor.execute("SELECT paid_until, custom_name FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
         res = cursor.fetchone()
+        paid_until = res[0] if res else None
+        custom_name = str(res[1]).strip() if res and res[1] else None
         paid_str = ""
-        if res and res[0]:
+        if paid_until:
             try:
-                pd = datetime.strptime(res[0], "%Y-%m-%d").strftime("%d.%m.%Y")
+                pd = datetime.strptime(paid_until, "%Y-%m-%d").strftime("%d.%m.%Y")
                 paid_str = f"\n   {EMOJI['money']} Оплачено до: <b>{pd}</b>"
             except:
                 pass
         uname_display = f"@{uname}" if uname else "нет @"
-        text += f"<b>{i}. {escape_html(name)}</b>\n   {escape_html(uname_display)} | ID: <code>{user_id}</code>\n   {EMOJI['calendar']} {day} число, {EMOJI['clock']} {time}{paid_str}\n\n"
+        if custom_name:
+            tg_note = f" ({escape_html(name)})" if name and name != "Недоступен" else ""
+            title_html = f"<b>{i}. {escape_html(custom_name)}</b>{tg_note}"
+        else:
+            title_html = f"<b>{i}. {escape_html(name)}</b>"
+        text += f"{title_html}\n   {escape_html(uname_display)} | ID: <code>{user_id}</code>\n   {EMOJI['calendar']} {day} число, {EMOJI['clock']} {time}{paid_str}\n\n"
         
-        btn_label = f"{i}. {name}"
-        if uname and len(btn_label) < 25:
-            btn_label += f" (@{uname})"
+        if custom_name:
+            btn_label = f"{i}. {custom_name}"
+        else:
+            btn_label = f"{i}. {name}"
+            if uname and len(btn_label) < 25:
+                btn_label += f" (@{uname})"
         users_data.append((user_id, btn_label, day, time))
     conn.close()
     
@@ -642,57 +758,72 @@ async def payment_stats_button(message: Message):
 @dp.message(F.text == f"{EMOJI['remove']} Удалить пользователя")
 async def remove_user_button(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id): return
-    users = get_users_for_admin(message.from_user.id)
+    admin_id = message.from_user.id
+    users = get_users_for_admin(admin_id)
     if not users: return await message.answer(f"{EMOJI['info']} У вас нет привязанных пользователей.")
     await state.set_state(AdminStates.waiting_unlink_user)
     text = f"{EMOJI['remove']} <b>Удаление пользователя</b>\n{format_divider()}"
     for uid, _, _, _ in users:
-        try: u = await bot.get_chat(uid); text += f"• <code>{uid}</code> - {escape_html(u.full_name or 'Без имени')}\n"
-        except: text += f"• <code>{uid}</code> - Недоступен\n"
+        custom_name = get_user_custom_name(uid, admin_id)
+        try: u = await bot.get_chat(uid); tg_name = u.full_name or 'Без имени'
+        except: tg_name = 'Недоступен'
+        if custom_name:
+            label = f"{escape_html(custom_name)} ({escape_html(tg_name)})" if tg_name != 'Недоступен' else escape_html(custom_name)
+        else:
+            label = escape_html(tg_name)
+        text += f"• <code>{uid}</code> - {label}\n"
     text += f"{format_divider()}\n{EMOJI['info']} Введите ID пользователя для удаления:"
     await message.answer(text, reply_markup=get_cancel_keyboard(), parse_mode='HTML')
 
 @dp.message(F.text == f"{EMOJI['search']} Неоплатившие")
 async def unpaid_users_button(message: Message):
     if not is_admin(message.from_user.id): return
-    unpaid_users = get_unpaid_user_ids(message.from_user.id)
+    admin_id = message.from_user.id
+    unpaid_users = get_unpaid_user_ids(admin_id)
     if not unpaid_users: return await message.answer(f"{EMOJI['success']} Все пользователи оплатили в этом месяце (или оплатили наперед)!")
     text = f"{EMOJI['search']} <b>Не оплатили в {datetime.now().strftime('%B %Y')}:</b>\n{format_divider()}"
     for i, uid in enumerate(unpaid_users, 1):
-        try: u = await bot.get_chat(uid); text += f"{i}. {format_user_info(uid, u.full_name, u.username)}\n\n"
-        except: text += f"{i}. {EMOJI['user']} Недоступен (ID: <code>{uid}</code>)\n\n"
+        custom_name = get_user_custom_name(uid, admin_id)
+        try: u = await bot.get_chat(uid); name, uname = u.full_name, u.username
+        except: name, uname = None, None
+        text += f"{i}. {format_user_info(uid, name, uname, custom_name=custom_name)}\n\n"
     await message.answer(text, parse_mode='HTML')
 
 @dp.message(F.text == f"{EMOJI['alert']} Просроченные")
 async def overdue_payments_button(message: Message):
     if not is_admin(message.from_user.id): return
+    admin_id = message.from_user.id
     now = datetime.now()
-    overdue = get_overdue_pending_payments(message.from_user.id, now)
+    overdue = get_overdue_pending_payments(admin_id, now)
     if not overdue: return await message.answer(f"{EMOJI['success']} Нет просроченных платежей!")
     text = f"{EMOJI['alert']} <b>Просроченные платежи:</b>\n{format_divider()}"
     for uid, due_date in overdue:
+        custom_name = get_user_custom_name(uid, admin_id)
         try: u = await bot.get_chat(uid); name, uname = u.full_name, u.username
         except: name, uname = "Недоступен", None
         delta = now - parse_db_datetime(due_date)
         days_overdue = delta.days
         hours_overdue = max(0, int(delta.total_seconds() // 3600))
         delay_str = f"{days_overdue} дн." if days_overdue >= 1 else f"{hours_overdue} ч."
-        text += f"{format_user_info(uid, name, uname)}\n{EMOJI['clock']} Просрочка: <b>{delay_str}</b>\n\n"
+        text += f"{format_user_info(uid, name, uname, custom_name=custom_name)}\n{EMOJI['clock']} Просрочка: <b>{delay_str}</b>\n\n"
     await message.answer(text, parse_mode='HTML')
 
 @dp.message(F.text == f"{EMOJI['check']} Подтвердить оплаты")
 async def confirm_payments_button(message: Message):
     if not is_admin(message.from_user.id): return
+    admin_id = message.from_user.id
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute('SELECT user_id, payment_date FROM payments WHERE admin_id = ? AND confirmed = FALSE ORDER BY payment_date DESC LIMIT 10', (message.from_user.id,))
+    cursor.execute('SELECT user_id, payment_date FROM payments WHERE admin_id = ? AND confirmed = FALSE ORDER BY payment_date DESC LIMIT 10', (admin_id,))
     pending = cursor.fetchall()
     conn.close()
     if not pending: return await message.answer(f"{EMOJI['success']} Нет платежей, ожидающих подтверждения!")
     text = f"{EMOJI['check']} <b>Ожидают подтверждения:</b>\n{format_divider()}"
     for uid, pd in pending:
-        try: u = await bot.get_chat(uid); text += f"{format_user_info(uid, u.full_name, u.username)}\n{EMOJI['calendar']} Дата: <b>{pd}</b>\n\n"
-        except: pass
+        custom_name = get_user_custom_name(uid, admin_id)
+        try: u = await bot.get_chat(uid); name, uname = u.full_name, u.username
+        except: name, uname = None, None
+        text += f"{format_user_info(uid, name, uname, custom_name=custom_name)}\n{EMOJI['calendar']} Дата: <b>{pd}</b>\n\n"
     await message.answer(text, parse_mode='HTML')
 
 @dp.message(F.text == f"{EMOJI['cancel']} Отмена")
@@ -709,14 +840,14 @@ async def select_user_callback(callback: CallbackQuery, state: FSMContext):
     
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT payment_day, payment_time, payment_message, paid_until FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
+    cursor.execute("SELECT payment_day, payment_time, payment_message, paid_until, custom_name FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
     link = cursor.fetchone()
     conn.close()
     
     if not link:
         return await callback.answer("Пользователь не найден или отвязан.", show_alert=True)
         
-    day, time, msg, paid_until = link
+    day, time, msg, paid_until, custom_name = link
     try:
         u = await bot.get_chat(user_id)
         name = u.full_name or "Без имени"
@@ -731,12 +862,18 @@ async def select_user_callback(callback: CallbackQuery, state: FSMContext):
             paid_info = datetime.strptime(paid_until, "%Y-%m-%d").strftime("%d.%m.%Y")
         except:
             paid_info = paid_until
+
+    custom_label = escape_html(custom_name) if custom_name else "Не задано"
+    tg_link_html = f'<a href="tg://user?id={user_id}">{escape_html(name)}</a>'
+    status_text = get_user_payment_status_text(user_id, admin_id, paid_until)
             
     text = (
         f"{EMOJI['user']} <b>Управление пользователем</b>\n{format_divider()}"
-        f"👤 <b>Имя:</b> {escape_html(name)}\n"
+        f"📝 <b>Заметка (имя):</b> <b>{custom_label}</b>\n"
+        f"👤 <b>Имя в Telegram:</b> {tg_link_html}\n"
         f"🏷 <b>Логин:</b> {escape_html(uname)}\n"
         f"🆔 <b>ID:</b> <code>{user_id}</code>\n\n"
+        f"📌 <b>Статус оплаты:</b> {status_text}\n"
         f"{EMOJI['calendar']} <b>День напоминания:</b> {day} число\n"
         f"{EMOJI['clock']} <b>Время напоминания:</b> {time}\n"
         f"{EMOJI['money']} <b>Оплачено до:</b> <b>{paid_info}</b>\n"
@@ -782,6 +919,7 @@ async def start_chat_with_user_callback(callback: CallbackQuery, state: FSMConte
         name, uname = u.full_name or "Пользователь", u.username
     except:
         name, uname = "Пользователь", None
+    custom_name = get_user_custom_name(user_id, admin_id)
         
     alias, _, _ = get_admin_settings(admin_id)
     try:
@@ -796,7 +934,7 @@ async def start_chat_with_user_callback(callback: CallbackQuery, state: FSMConte
         
     await callback.message.edit_text(
         f"{EMOJI['chat']} <b>Чат с пользователем</b>\n{format_divider()}"
-        f"{format_user_info(user_id, name, uname)}\n\n"
+        f"{format_user_info(user_id, name, uname, custom_name=custom_name)}\n\n"
         f"{EMOJI['success']} Сессия диалога открыта!\n"
         f"Отправляйте сообщения в этот чат — они будут пересылаться пользователю.\n\n"
         f"Для завершения чата нажмите кнопку <b>'{EMOJI['back']} Назад'</b> на клавиатуре.",
@@ -832,13 +970,14 @@ async def user_payment_stats_callback(callback: CallbackQuery):
     cursor.execute("SELECT payment_date, confirmed, amount FROM payments WHERE user_id=? AND admin_id=? ORDER BY id DESC LIMIT 5", (user_id, admin_id))
     recent_payments = cursor.fetchall()
     
-    cursor.execute("SELECT paid_until, payment_day, payment_time FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
+    cursor.execute("SELECT paid_until, payment_day, payment_time, custom_name FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
     link = cursor.fetchone()
     conn.close()
     
     paid_str = "Не установлена"
     day_str = "-"
     time_str = "-"
+    custom_name = None
     if link:
         if link[0]:
             try:
@@ -847,10 +986,17 @@ async def user_payment_stats_callback(callback: CallbackQuery):
                 paid_str = link[0]
         day_str = str(link[1])
         time_str = str(link[2])
+        custom_name = str(link[3]).strip() if link[3] else None
+
+    user_label = (
+        f"{escape_html(custom_name)} ({escape_html(name)}, {escape_html(uname)})"
+        if custom_name
+        else f"{escape_html(name)} ({escape_html(uname)})"
+    )
         
     text = (
         f"{EMOJI['stats']} <b>Статистика платежей пользователя</b>\n{format_divider()}"
-        f"👤 <b>Пользователь:</b> {escape_html(name)} ({escape_html(uname)})\n"
+        f"👤 <b>Пользователь:</b> {user_label}\n"
         f"🆔 <b>ID:</b> <code>{user_id}</code>\n"
         f"📅 <b>График:</b> {day_str} число в {time_str}\n"
         f"💰 <b>Оплачено до:</b> <b>{paid_str}</b>\n\n"
@@ -920,16 +1066,86 @@ async def send_reminder_now_callback(callback: CallbackQuery):
         logging.error(f"Ошибка при отправке напоминания {user_id}: {e}")
         await callback.answer(f"{EMOJI['error']} Не удалось отправить. Возможно, бот заблокирован пользователем.", show_alert=True)
 
+@dp.callback_query(F.data.regexp(r"^mark_paid_(\d+)$"))
+async def mark_paid_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id): return
+    user_id = int(callback.data.split("_")[2])
+    admin_id = callback.from_user.id
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT custom_name FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
+    link = cursor.fetchone()
+    if not link:
+        conn.close()
+        return await callback.answer("Пользователь не найден или отвязан.", show_alert=True)
+    custom_name = str(link[0]).strip() if link[0] else None
+    cursor.execute("SELECT 1 FROM payments WHERE user_id=? AND admin_id=? AND confirmed=FALSE LIMIT 1", (user_id, admin_id))
+    has_unconfirmed = cursor.fetchone() is not None
+    conn.close()
+
+    try:
+        u = await bot.get_chat(user_id)
+        tg_name, uname = u.full_name, u.username
+    except:
+        tg_name, uname = None, None
+
+    action_desc = (
+        "У пользователя уже есть неподтверждённый платёж — он будет подтверждён."
+        if has_unconfirmed
+        else "Будет создана подтверждённая запись об оплате за сегодня."
+    )
+    text = (
+        f"{EMOJI['money']} <b>Подтверждение оплаты вручную</b>\n{format_divider()}"
+        f"{format_user_info(user_id, tg_name, uname, custom_name=custom_name)}\n\n"
+        f"{EMOJI['info']} {action_desc}\n"
+        f"Просрочка и напоминания в ожидании будут сняты, а пользователь получит уведомление об оплате."
+    )
+    await callback.message.edit_text(text, reply_markup=get_mark_paid_confirm_keyboard(user_id), parse_mode='HTML')
+
+@dp.callback_query(F.data.regexp(r"^mark_paid_confirm_(\d+)$"))
+async def mark_paid_confirm_callback(callback: CallbackQuery):
+    if not is_admin(callback.from_user.id): return
+    user_id = int(callback.data.split("_")[3])
+    admin_id = callback.from_user.id
+
+    result = mark_user_paid_by_admin(user_id, admin_id)
+    if result == "not_linked":
+        return await callback.answer("Пользователь не найден.", show_alert=True)
+
+    try:
+        await bot.send_message(user_id, f"{EMOJI['success']} <b>Платеж подтвержден!</b>", parse_mode='HTML')
+    except:
+        pass
+
+    result_msg = (
+        "Ожидающий платёж подтверждён."
+        if result == "confirmed_existing"
+        else "Оплата за сегодня отмечена и подтверждена."
+    )
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"{EMOJI['user']} К пользователю", callback_data=f"select_user_{user_id}")],
+        [InlineKeyboardButton(text=f"{EMOJI['list']} К списку пользователей", callback_data="back_to_users_list")],
+    ])
+    await callback.message.edit_text(
+        f"{EMOJI['success']} <b>Оплата отмечена!</b>\n\n{result_msg}",
+        reply_markup=keyboard,
+        parse_mode='HTML',
+    )
+    await callback.answer("Оплата отмечена")
+
 @dp.callback_query(F.data.startswith("delete_user_"))
 async def delete_user_callback(callback: CallbackQuery):
     if not is_admin(callback.from_user.id): return
     user_id = int(callback.data.split("_")[2])
+    custom_name = get_user_custom_name(user_id, callback.from_user.id)
     
     try:
         u = await bot.get_chat(user_id)
-        name = u.full_name or f"ID {user_id}"
+        tg_name = u.full_name or f"ID {user_id}"
     except:
-        name = f"ID {user_id}"
+        tg_name = f"ID {user_id}"
+    name = f"{custom_name} ({tg_name})" if custom_name else tg_name
         
     text = (
         f"{EMOJI['warning']} <b>Удаление пользователя</b>\n{format_divider()}"
@@ -971,29 +1187,81 @@ async def edit_user_settings_callback(callback: CallbackQuery):
     
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT payment_day, payment_time, payment_message FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
+    cursor.execute("SELECT payment_day, payment_time, payment_message, custom_name FROM user_admin_links WHERE user_id=? AND admin_id=?", (user_id, admin_id))
     link = cursor.fetchone()
     conn.close()
     
     if not link:
         return await callback.answer("Пользователь не найден.", show_alert=True)
         
-    day, time, msg = link
+    day, time, msg, custom_name = link
     try:
         u = await bot.get_chat(user_id)
         name = u.full_name or "Без имени"
     except:
         name = f"ID {user_id}"
+    custom_label = escape_html(custom_name) if custom_name else "Не задана"
         
     text = (
         f"{EMOJI['settings']} <b>Настройки пользователя</b>\n{format_divider()}"
+        f"📝 <b>Заметка (имя):</b> <b>{custom_label}</b>\n"
         f"👤 <b>Пользователь:</b> {escape_html(name)}\n"
-        f"📅 <b>День напоминания:</b> {day} число\n"
-        f"⏰ <b>Время напоминания:</b> {time}\n"
-        f"💬 <b>Текст напоминания:</b> <i>{escape_html(msg[:100])}{'...' if len(msg) > 100 else ''}</i>\n\n"
+        f"{EMOJI['calendar']} <b>День напоминания:</b> {day} число\n"
+        f"{EMOJI['clock']} <b>Время напоминания:</b> {time}\n"
+        f"{EMOJI['chat']} <b>Текст напоминания:</b> <i>{escape_html(msg[:100])}{'...' if len(msg) > 100 else ''}</i>\n\n"
         f"Выберите, что хотите изменить:"
     )
     await callback.message.edit_text(text, reply_markup=get_edit_user_settings_keyboard(user_id), parse_mode='HTML')
+
+@dp.callback_query(F.data.startswith("edit_custom_name_"))
+async def edit_custom_name_callback(callback: CallbackQuery, state: FSMContext):
+    if not is_admin(callback.from_user.id): return
+    user_id = int(callback.data.split("_")[3])
+    admin_id = callback.from_user.id
+    current_name = get_user_custom_name(user_id, admin_id)
+    current_str = escape_html(current_name) if current_name else "Не задано"
+    await state.set_state(AdminStates.waiting_edit_custom_name)
+    await state.update_data(edit_user_id=user_id)
+    try:
+        await callback.message.delete()
+    except:
+        pass
+    text = (
+        f"✏️ <b>Имя (заметка) для пользователя</b>\n{format_divider()}"
+        f"🆔 ID: <code>{user_id}</code>\n"
+        f"Текущая заметка: <b>{current_str}</b>\n\n"
+        f"Введите понятное имя для себя (до 60 символов) — пользователь его не увидит.\n\n"
+        f"<i>💡 Отправьте <code>0</code> или <code>сброс</code>, чтобы удалить заметку.</i>"
+    )
+    await bot.send_message(admin_id, text, reply_markup=get_cancel_keyboard(), parse_mode='HTML')
+
+@dp.message(StateFilter(AdminStates.waiting_edit_custom_name))
+async def process_edit_custom_name(message: Message, state: FSMContext):
+    if message.text == f"{EMOJI['cancel']} Отмена": return await cancel_button(message, state)
+    raw = (message.text or "").strip()
+    data = await state.get_data()
+    user_id = data.get('edit_user_id')
+    admin_id = message.from_user.id
+
+    if raw.lower() in ['0', 'сброс', 'удалить', 'очистить']:
+        set_user_custom_name(user_id, admin_id, None)
+        await state.clear()
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=f"{EMOJI['user']} К управлению пользователем", callback_data=f"select_user_{user_id}")]
+        ])
+        await message.answer(f"{EMOJI['success']} Заметка (имя) пользователя удалена.", reply_markup=get_admin_keyboard())
+        return await message.answer("Перейти к пользователю:", reply_markup=keyboard)
+
+    if len(raw) < 1 or len(raw) > 60:
+        return await message.answer(f"{EMOJI['error']} Введите имя от 1 до 60 символов (или <code>0</code> для сброса).", parse_mode='HTML')
+
+    set_user_custom_name(user_id, admin_id, raw)
+    await state.clear()
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"{EMOJI['user']} К управлению пользователем", callback_data=f"select_user_{user_id}")]
+    ])
+    await message.answer(f"{EMOJI['success']} <b>Имя для пользователя сохранено:</b> {escape_html(raw)}", reply_markup=get_admin_keyboard(), parse_mode='HTML')
+    await message.answer("Перейти к пользователю:", reply_markup=keyboard)
 
 @dp.callback_query(F.data.startswith("edit_day_"))
 async def edit_day_callback(callback: CallbackQuery, state: FSMContext):
@@ -1302,6 +1570,11 @@ async def complete_user_addition(admin_id: int, user_id: int, day: int, time: st
     scheduler.add_job(send_payment_reminder, CronTrigger(day=day, hour=hour, minute=minute), args=[user_id, admin_id, msg], id=f"payment_{user_id}_{admin_id}", replace_existing=True)
     await state.clear()
     await message.answer(f"{EMOJI['success']} <b>Пользователь добавлен!</b>", reply_markup=get_admin_keyboard(), parse_mode='HTML')
+    quick_kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✏️ Задать имя (заметку)", callback_data=f"edit_custom_name_{user_id}")],
+        [InlineKeyboardButton(text=f"{EMOJI['user']} К пользователю", callback_data=f"select_user_{user_id}")],
+    ])
+    await message.answer("Хотите сразу подписать пользователя для себя?", reply_markup=quick_kb)
     try: await bot.send_message(user_id, f"{EMOJI['bell']} <b>Вы добавлены в систему!</b>\nНапоминания: {day} числа в {time}", reply_markup=get_user_keyboard(), parse_mode='HTML')
     except: pass
 
@@ -1326,7 +1599,8 @@ async def forward_to_admin(message: Message, state: FSMContext):
     _, _, show_notifications = get_admin_settings(admin_id)
     if not show_notifications: return await message.answer(f"{EMOJI['success']} Сообщение отправлено")
     try:
-        user_info = format_user_info(message.from_user.id, message.from_user.full_name, message.from_user.username)
+        custom_name = get_user_custom_name(message.from_user.id, admin_id)
+        user_info = format_user_info(message.from_user.id, message.from_user.full_name, message.from_user.username, custom_name=custom_name)
         txt = f"{EMOJI['chat']} <b>Сообщение от пользователя</b>\n{user_info}\n\n"
         if message.text: await bot.send_message(admin_id, txt + escape_html(message.text), parse_mode='HTML')
         else: await bot.send_message(admin_id, txt + "[Медиафайл]", parse_mode='HTML')
@@ -1440,6 +1714,7 @@ async def check_overdue_payments(now: Optional[datetime] = None) -> int:
         has_unconfirmed = cursor.fetchone() is not None
         conn.close()
 
+        custom_name = get_user_custom_name(uid, aid)
         try:
             u = await bot.get_chat(uid)
             name, uname = u.full_name or "Без имени", u.username
@@ -1456,7 +1731,7 @@ async def check_overdue_payments(now: Optional[datetime] = None) -> int:
         text = (
             f"{EMOJI['alert']} <b>Просрочка платежа!</b>\n"
             f"{format_divider()}"
-            f"{format_user_info(uid, name, uname)}\n\n"
+            f"{format_user_info(uid, name, uname, custom_name=custom_name)}\n\n"
             f"{EMOJI['clock']} Срок оплаты истёк: <b>{format_date(due_dt)}</b> (просрочка: <b>{delay_str}</b>)\n\n"
             f"{status_line}"
         )
@@ -1506,10 +1781,11 @@ async def payment_confirmation(callback: CallbackQuery):
     await callback.message.edit_text(callback.message.html_text + f"\n\n{EMOJI['success']} <b>Отправлено!</b>", parse_mode='HTML')
     user_name = callback.from_user.full_name or "Без имени"
     username = callback.from_user.username
+    custom_name = get_user_custom_name(user_id, admin_id)
     admin_text = (
         f"{EMOJI['money']} <b>Новое подтверждение!</b>\n"
         f"{format_divider()}"
-        f"{format_user_info(user_id, user_name, username)}\n\n"
+        f"{format_user_info(user_id, user_name, username, custom_name=custom_name)}\n\n"
         f"{EMOJI['calendar']} Дата: <b>{datetime.now().strftime('%d.%m.%Y')}</b>\n"
         f"{EMOJI['clock']} Время: <b>{datetime.now().strftime('%H:%M')}</b>"
     )
@@ -1519,7 +1795,7 @@ async def payment_confirmation(callback: CallbackQuery):
         logging.error(f"Ошибка отправки уведомления админу {admin_id}: {e}")
     await callback.answer("Отправлено")
 
-@dp.callback_query(F.data.startswith("confirm_"))
+@dp.callback_query(F.data.regexp(r"^confirm_(\d+)$"))
 async def confirm_payment(callback: CallbackQuery):
     if not is_admin(callback.from_user.id): return
     user_id = int(callback.data.split("_")[1])
@@ -1539,7 +1815,7 @@ async def confirm_payment(callback: CallbackQuery):
     except: pass
     await callback.answer("Подтверждено")
 
-@dp.callback_query(F.data.startswith("reject_"))
+@dp.callback_query(F.data.regexp(r"^reject_(\d+)$"))
 async def reject_payment(callback: CallbackQuery):
     if not is_admin(callback.from_user.id): return
     user_id = int(callback.data.split("_")[1])
@@ -1601,7 +1877,8 @@ async def handle_unknown_message(message: Message, state: FSMContext):
             try:
                 _, _, show_notifications = get_admin_settings(admin_id)
                 if show_notifications:
-                    user_info = format_user_info(user_id, message.from_user.full_name, message.from_user.username)
+                    custom_name = get_user_custom_name(user_id, admin_id)
+                    user_info = format_user_info(user_id, message.from_user.full_name, message.from_user.username, custom_name=custom_name)
                     txt = f"{EMOJI['chat']} <b>Сообщение от пользователя</b>\n{user_info}\n\n"
                     if message.text:
                         await bot.send_message(admin_id, txt + escape_html(message.text), parse_mode='HTML')
