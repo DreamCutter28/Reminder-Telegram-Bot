@@ -51,6 +51,11 @@ EMOJI = {
     'check': '✔️', 'loading': '⏳', 'rocket': '🚀', 'broadcast': '📢'
 }
 
+MONTHS_RU = [
+    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+]
+
 class AdminStates(StatesGroup):
     waiting_user_id = State()
     waiting_day = State()
@@ -307,6 +312,30 @@ def set_user_custom_name(user_id: int, admin_id: int, custom_name: Optional[str]
     conn.close()
     return changed
 
+def _confirm_latest_unconfirmed_payment(cursor, user_id: int, admin_id: int, now: datetime) -> bool:
+    """Confirm latest unconfirmed payment; refresh payment_date to today if it came from a prior month."""
+    today_str = now.date().isoformat()
+    month_start_str = now.date().replace(day=1).isoformat()
+    cursor.execute(
+        'SELECT id, payment_date FROM payments WHERE user_id = ? AND admin_id = ? AND confirmed = FALSE ORDER BY id DESC LIMIT 1',
+        (user_id, admin_id),
+    )
+    row = cursor.fetchone()
+    if not row:
+        return False
+
+    latest_id, latest_date = row[0], row[1]
+    if not latest_date or str(latest_date)[:10] < month_start_str:
+        cursor.execute('UPDATE payments SET confirmed = TRUE, payment_date = ? WHERE id = ?', (today_str, latest_id))
+    else:
+        cursor.execute('UPDATE payments SET confirmed = TRUE WHERE id = ?', (latest_id,))
+
+    cursor.execute(
+        'DELETE FROM payments WHERE user_id = ? AND admin_id = ? AND confirmed = FALSE AND id != ?',
+        (user_id, admin_id, latest_id),
+    )
+    return True
+
 def mark_user_paid_by_admin(user_id: int, admin_id: int, now: Optional[datetime] = None) -> str:
     now = now or datetime.now()
     conn = get_db_connection()
@@ -316,13 +345,7 @@ def mark_user_paid_by_admin(user_id: int, admin_id: int, now: Optional[datetime]
         conn.close()
         return "not_linked"
 
-    cursor.execute(
-        'SELECT id FROM payments WHERE user_id = ? AND admin_id = ? AND confirmed = FALSE ORDER BY id DESC LIMIT 1',
-        (user_id, admin_id),
-    )
-    row = cursor.fetchone()
-    if row:
-        cursor.execute('UPDATE payments SET confirmed = TRUE WHERE id = ?', (row[0],))
+    if _confirm_latest_unconfirmed_payment(cursor, user_id, admin_id, now):
         result = "confirmed_existing"
     else:
         cursor.execute(
@@ -775,38 +798,63 @@ async def remove_user_button(message: Message, state: FSMContext):
     text += f"{format_divider()}\n{EMOJI['info']} Введите ID пользователя для удаления:"
     await message.answer(text, reply_markup=get_cancel_keyboard(), parse_mode='HTML')
 
-@dp.message(F.text == f"{EMOJI['search']} Неоплатившие")
+@dp.message(F.text.in_([f"{EMOJI['search']} Неоплатившие", f"{EMOJI['alert']} Просроченные"]))
 async def unpaid_users_button(message: Message):
     if not is_admin(message.from_user.id): return
     admin_id = message.from_user.id
-    unpaid_users = get_unpaid_user_ids(admin_id)
-    if not unpaid_users: return await message.answer(f"{EMOJI['success']} Все пользователи оплатили в этом месяце (или оплатили наперед)!")
-    text = f"{EMOJI['search']} <b>Не оплатили в {datetime.now().strftime('%B %Y')}:</b>\n{format_divider()}"
-    for i, uid in enumerate(unpaid_users, 1):
-        custom_name = get_user_custom_name(uid, admin_id)
-        try: u = await bot.get_chat(uid); name, uname = u.full_name, u.username
-        except: name, uname = None, None
-        text += f"{i}. {format_user_info(uid, name, uname, custom_name=custom_name)}\n\n"
-    await message.answer(text, parse_mode='HTML')
-
-@dp.message(F.text == f"{EMOJI['alert']} Просроченные")
-async def overdue_payments_button(message: Message):
-    if not is_admin(message.from_user.id): return
-    admin_id = message.from_user.id
     now = datetime.now()
-    overdue = get_overdue_pending_payments(admin_id, now)
-    if not overdue: return await message.answer(f"{EMOJI['success']} Нет просроченных платежей!")
-    text = f"{EMOJI['alert']} <b>Просроченные платежи:</b>\n{format_divider()}"
-    for uid, due_date in overdue:
-        custom_name = get_user_custom_name(uid, admin_id)
-        try: u = await bot.get_chat(uid); name, uname = u.full_name, u.username
-        except: name, uname = "Недоступен", None
-        delta = now - parse_db_datetime(due_date)
-        days_overdue = delta.days
-        hours_overdue = max(0, int(delta.total_seconds() // 3600))
-        delay_str = f"{days_overdue} дн." if days_overdue >= 1 else f"{hours_overdue} ч."
-        text += f"{format_user_info(uid, name, uname, custom_name=custom_name)}\n{EMOJI['clock']} Просрочка: <b>{delay_str}</b>\n\n"
-    await message.answer(text, parse_mode='HTML')
+    overdue_entries = get_overdue_pending_payments(admin_id, now)
+    overdue_map = dict(overdue_entries)
+    unpaid_ids = get_unpaid_user_ids(admin_id, now)
+    other_unpaid = [uid for uid in unpaid_ids if uid not in overdue_map]
+
+    if not overdue_entries and not other_unpaid:
+        return await message.answer(f"{EMOJI['success']} Все пользователи оплатили в этом месяце (или оплатили наперед)!")
+
+    days_by_user = {uid: day for uid, day, _, _ in get_users_for_admin(admin_id)}
+    month_label = f"{MONTHS_RU[now.month - 1]} {now.year}"
+    text = f"{EMOJI['search']} <b>Неоплатившие ({month_label}):</b>\n{format_divider()}"
+    buttons = []
+
+    if overdue_entries:
+        text += f"{EMOJI['alert']} <b>Просроченные ({len(overdue_entries)}):</b>\n\n"
+        for uid, due_date in overdue_entries:
+            custom_name = get_user_custom_name(uid, admin_id)
+            try: u = await bot.get_chat(uid); name, uname = u.full_name, u.username
+            except: name, uname = None, None
+            delta = now - parse_db_datetime(due_date)
+            days_overdue = delta.days
+            hours_overdue = max(0, int(delta.total_seconds() // 3600))
+            delay_str = f"{days_overdue} дн." if days_overdue >= 1 else f"{hours_overdue} ч."
+            text += f"{format_user_info(uid, name, uname, custom_name=custom_name)}\n{EMOJI['clock']} Просрочка: <b>{delay_str}</b>\n\n"
+            if len(buttons) < 25:
+                btn_title = custom_name or name or f"ID {uid}"
+                btn_text = f"{EMOJI['alert']} {btn_title} ({delay_str})"
+                if len(btn_text) > 55:
+                    btn_text = btn_text[:52] + "..."
+                buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"select_user_{uid}")])
+
+    if other_unpaid:
+        text += f"{EMOJI['loading']} <b>Ожидают оплаты в этом месяце ({len(other_unpaid)}):</b>\n\n"
+        for uid in other_unpaid:
+            custom_name = get_user_custom_name(uid, admin_id)
+            try: u = await bot.get_chat(uid); name, uname = u.full_name, u.username
+            except: name, uname = None, None
+            day_val = days_by_user.get(uid)
+            day_line = f"\n{EMOJI['calendar']} День оплаты: <b>{day_val} число</b>" if day_val is not None else ""
+            text += f"{format_user_info(uid, name, uname, custom_name=custom_name)}{day_line}\n\n"
+            if len(buttons) < 25:
+                btn_title = custom_name or name or f"ID {uid}"
+                day_suffix = f" ({day_val} числ.)" if day_val is not None else ""
+                btn_text = f"{EMOJI['loading']} {btn_title}{day_suffix}"
+                if len(btn_text) > 55:
+                    btn_text = btn_text[:52] + "..."
+                buttons.append([InlineKeyboardButton(text=btn_text, callback_data=f"select_user_{uid}")])
+
+    if len(text) > 3950:
+        text = text[:3900] + "\n\n<i>...список сокращён, используйте кнопки ниже.</i>"
+    keyboard = InlineKeyboardMarkup(inline_keyboard=buttons) if buttons else None
+    await message.answer(text, reply_markup=keyboard, parse_mode='HTML')
 
 @dp.message(F.text == f"{EMOJI['check']} Подтвердить оплаты")
 async def confirm_payments_button(message: Message):
@@ -1801,12 +1849,9 @@ async def confirm_payment(callback: CallbackQuery):
     user_id = int(callback.data.split("_")[1])
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT id FROM payments WHERE user_id=? AND admin_id=? AND confirmed=FALSE ORDER BY id DESC LIMIT 1", (user_id, callback.from_user.id))
-    row = cursor.fetchone()
-    if not row:
+    if not _confirm_latest_unconfirmed_payment(cursor, user_id, callback.from_user.id, datetime.now()):
         conn.close()
         return await callback.answer("Уже обработано.", show_alert=True)
-    cursor.execute("UPDATE payments SET confirmed = TRUE WHERE id=?", (row[0],))
     cursor.execute("DELETE FROM pending_payments WHERE user_id=? AND admin_id=?", (user_id, callback.from_user.id))
     conn.commit()
     conn.close()

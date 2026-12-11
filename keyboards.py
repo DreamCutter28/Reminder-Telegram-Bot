@@ -24,9 +24,8 @@ def get_admin_keyboard() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=[
         [KeyboardButton(text=f"{EMOJI['list']} Список пользователей"), KeyboardButton(text=f"{EMOJI['stats']} Статистика оплат")],
         [KeyboardButton(text=f"{EMOJI['add']} Добавить пользователя"), KeyboardButton(text=f"{EMOJI['remove']} Удалить пользователя")],
-        [KeyboardButton(text=f"{EMOJI['search']} Неоплатившие"), KeyboardButton(text=f"{EMOJI['alert']} Просроченные")],
-        [KeyboardButton(text=f"{EMOJI['check']} Подтвердить оплаты"), KeyboardButton(text=f"{EMOJI['chat']} Активные чаты")],
-        [KeyboardButton(text=f"{EMOJI['settings']} Настройки админа")]
+        [KeyboardButton(text=f"{EMOJI['search']} Неоплатившие"), KeyboardButton(text=f"{EMOJI['check']} Подтвердить оплаты")],
+        [KeyboardButton(text=f"{EMOJI['chat']} Активные чаты"), KeyboardButton(text=f"{EMOJI['settings']} Настройки админа")]
     ], resize_keyboard=True)
 
 def get_mixed_keyboard(is_admin: bool) -> ReplyKeyboardMarkup:
