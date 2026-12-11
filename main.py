@@ -9,6 +9,7 @@ import os
 from dotenv import load_dotenv
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.types import Message, CallbackQuery, BotCommand, InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup, KeyboardButton
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -16,6 +17,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
+from apscheduler.triggers.interval import IntervalTrigger
 
 from keyboards import (
     get_user_keyboard, 
@@ -38,6 +40,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_IDS_STR = os.getenv("ADMIN_IDS", "")
 ADMINS = [int(admin_id.strip()) for admin_id in ADMIN_IDS_STR.split(",") if admin_id.strip()]
 PAYMENT_TIMEOUT_DAYS = int(os.getenv("PAYMENT_TIMEOUT_DAYS", "1"))
+DB_PATH = "payment_bot.db"
 
 EMOJI = {
     'success': '✅', 'error': '❌', 'warning': '⚠️', 'info': '💡', 'money': '💰',
@@ -95,8 +98,15 @@ def format_payment_info(day: int, time: str, message: str) -> str:
 def format_divider() -> str:
     return f"{'━' * 20}\n\n"
 
+def parse_db_datetime(raw: str) -> datetime:
+    cleaned = str(raw).strip()
+    if cleaned.endswith('Z'):
+        cleaned = cleaned[:-1] + '+00:00'
+    dt = datetime.fromisoformat(cleaned)
+    return dt.replace(tzinfo=None) if dt.tzinfo else dt
+
 def init_db():
-    conn = sqlite3.connect('payment_bot.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute('''CREATE TABLE IF NOT EXISTS admin_settings (admin_id INTEGER PRIMARY KEY, alias TEXT NOT NULL DEFAULT 'Администратор', default_message TEXT NOT NULL DEFAULT 'Время оплаты! Пожалуйста, оплатите услуги.', show_notifications BOOLEAN DEFAULT TRUE, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
     cursor.execute('''CREATE TABLE IF NOT EXISTS user_admin_links (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, admin_id INTEGER NOT NULL, payment_day INTEGER NOT NULL, payment_time TEXT NOT NULL, payment_message TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, admin_id))''')
@@ -105,15 +115,20 @@ def init_db():
     cursor.execute('''CREATE TABLE IF NOT EXISTS active_chats (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, admin_id INTEGER NOT NULL, started_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(user_id, admin_id))''')
     cursor.execute('''CREATE TABLE IF NOT EXISTS message_history (id INTEGER PRIMARY KEY AUTOINCREMENT, from_user_id INTEGER NOT NULL, to_user_id INTEGER NOT NULL, message_type TEXT NOT NULL, message_content TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)''')
     conn.commit()
-    try:
-        cursor.execute("ALTER TABLE user_admin_links ADD COLUMN paid_until DATE")
-        conn.commit()
-    except sqlite3.OperationalError:
-        pass
+    for alter_sql in (
+        "ALTER TABLE user_admin_links ADD COLUMN paid_until DATE",
+        "ALTER TABLE pending_payments ADD COLUMN admin_notified BOOLEAN DEFAULT FALSE",
+        "ALTER TABLE pending_payments ADD COLUMN notified_at TIMESTAMP",
+    ):
+        try:
+            cursor.execute(alter_sql)
+            conn.commit()
+        except sqlite3.OperationalError:
+            pass
     conn.close()
 
 def get_db_connection():
-    return sqlite3.connect('payment_bot.db')
+    return sqlite3.connect(DB_PATH)
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMINS
@@ -154,7 +169,70 @@ def remove_user_from_admin(user_id: int, admin_id: int):
     except:
         pass
 
-def get_payment_stats(admin_id: int) -> Dict:
+def get_unpaid_user_ids(admin_id: int, now: Optional[datetime] = None) -> List[int]:
+    now = now or datetime.now()
+    today_str = now.date().isoformat()
+    month_start_str = now.date().replace(day=1).isoformat()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        '''
+        SELECT DISTINCT u.user_id
+        FROM user_admin_links u
+        WHERE u.admin_id = ?
+          AND NOT EXISTS (
+              SELECT 1 FROM payments p
+              WHERE p.user_id = u.user_id
+                AND p.admin_id = u.admin_id
+                AND p.confirmed = TRUE
+                AND SUBSTR(p.payment_date, 1, 10) >= ?
+          )
+          AND (u.paid_until IS NULL OR u.paid_until = '' OR SUBSTR(u.paid_until, 1, 10) <= ?)
+        ORDER BY u.user_id
+        ''',
+        (admin_id, month_start_str, today_str),
+    )
+    rows = [row[0] for row in cursor.fetchall()]
+    conn.close()
+    return rows
+
+def get_overdue_pending_payments(admin_id: int, now: Optional[datetime] = None) -> List[Tuple[int, str]]:
+    now = now or datetime.now()
+    today_str = now.date().isoformat()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        '''
+        SELECT pp.user_id, pp.due_date, u.paid_until
+        FROM pending_payments pp
+        JOIN user_admin_links u ON pp.user_id = u.user_id AND pp.admin_id = u.admin_id
+        WHERE pp.admin_id = ?
+        ORDER BY pp.due_date, pp.id
+        ''',
+        (admin_id,),
+    )
+    rows = cursor.fetchall()
+    conn.close()
+
+    seen = set()
+    overdue: List[Tuple[int, str]] = []
+    for uid, due_date, paid_until in rows:
+        if paid_until and str(paid_until)[:10] > today_str:
+            continue
+        try:
+            due_dt = parse_db_datetime(due_date)
+        except ValueError:
+            continue
+        if due_dt > now or uid in seen:
+            continue
+        seen.add(uid)
+        overdue.append((uid, due_date))
+    return overdue
+
+def get_payment_stats(admin_id: int, now: Optional[datetime] = None) -> Dict:
+    now = now or datetime.now()
+    today_str = now.date().isoformat()
+    month_start_str = now.date().replace(day=1).isoformat()
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute('SELECT COUNT(*) FROM payments WHERE admin_id = ? AND confirmed = TRUE', (admin_id,))
@@ -163,15 +241,40 @@ def get_payment_stats(admin_id: int) -> Dict:
     pending_payments = cursor.fetchone()[0]
     cursor.execute('SELECT COUNT(*) FROM user_admin_links WHERE admin_id = ?', (admin_id,))
     total_users = cursor.fetchone()[0]
-    current_month = datetime.now().replace(day=1)
-    cursor.execute('SELECT COUNT(*) FROM payments WHERE admin_id = ? AND confirmed = TRUE AND payment_date >= ?', (admin_id, current_month))
+    cursor.execute('SELECT COUNT(*) FROM payments WHERE admin_id = ? AND confirmed = TRUE AND SUBSTR(payment_date, 1, 10) >= ?', (admin_id, month_start_str))
     month_payments = cursor.fetchone()[0]
-    cursor.execute('SELECT COUNT(*) FROM pending_payments WHERE admin_id = ? AND due_date <= ?', (admin_id, datetime.now()))
-    overdue_payments = cursor.fetchone()[0]
-    cursor.execute('SELECT SUM(amount) FROM payments WHERE admin_id = ? AND confirmed = TRUE AND payment_date >= ?', (admin_id, current_month))
+    cursor.execute("SELECT COUNT(*) FROM user_admin_links WHERE admin_id = ? AND paid_until IS NOT NULL AND paid_until != '' AND SUBSTR(paid_until, 1, 10) > ?", (admin_id, today_str))
+    paid_ahead = cursor.fetchone()[0]
+    cursor.execute(
+        '''
+        SELECT COUNT(*) FROM user_admin_links u
+        WHERE u.admin_id = ?
+          AND (
+              EXISTS (
+                  SELECT 1 FROM payments p
+                  WHERE p.user_id = u.user_id AND p.admin_id = u.admin_id
+                    AND p.confirmed = TRUE AND SUBSTR(p.payment_date, 1, 10) >= ?
+              )
+              OR (u.paid_until IS NOT NULL AND u.paid_until != '' AND SUBSTR(u.paid_until, 1, 10) > ?)
+          )
+        ''',
+        (admin_id, month_start_str, today_str),
+    )
+    covered_this_month = cursor.fetchone()[0]
+    cursor.execute('SELECT SUM(amount) FROM payments WHERE admin_id = ? AND confirmed = TRUE AND SUBSTR(payment_date, 1, 10) >= ?', (admin_id, month_start_str))
     month_amount = cursor.fetchone()[0] or 0
     conn.close()
-    return {'confirmed': confirmed_payments, 'pending': pending_payments, 'total_users': total_users, 'month_payments': month_payments, 'overdue': overdue_payments, 'month_amount': month_amount}
+    overdue_payments = len(get_overdue_pending_payments(admin_id, now))
+    return {
+        'confirmed': confirmed_payments,
+        'pending': pending_payments,
+        'total_users': total_users,
+        'month_payments': month_payments,
+        'paid_ahead': paid_ahead,
+        'covered_this_month': covered_this_month,
+        'overdue': overdue_payments,
+        'month_amount': month_amount,
+    }
 
 def get_admin_settings(admin_id: int) -> tuple:
     conn = get_db_connection()
@@ -345,6 +448,7 @@ async def status_button(message: Message):
         stats = get_payment_stats(user_id)
         alias, default_message, show_notifications = get_admin_settings(user_id)
         text = f"{EMOJI['admin']} <b>Ваш статус: Администратор</b>\n{format_divider()}{EMOJI['user']} <b>Профиль:</b>\n• Псевдоним: <b>{escape_html(alias)}</b>\n• Уведомления: <b>{'Включены' if show_notifications else 'Выключены'}</b>\n\n{EMOJI['stats']} <b>Статистика:</b>\n• Пользователей: <b>{stats['total_users']}</b>\n• Всего платежей: <b>{stats['confirmed']}</b>\n• За текущий месяц: <b>{stats['month_payments']}</b>\n"
+        if stats['paid_ahead'] > 0: text += f"• Оплачено наперед: <b>{stats['paid_ahead']}</b>\n"
         if stats['month_amount'] > 0: text += f"• Сумма за месяц: <b>{stats['month_amount']:.2f} ₽</b>\n"
         if stats['pending'] > 0: text += f"{format_divider()}\n{EMOJI['loading']} Ожидают подтверждения: <b>{stats['pending']}</b>\n"
         if stats['overdue'] > 0: text += f"{format_divider()}{EMOJI['alert']} Просроченных: <b>{stats['overdue']}</b>\n"
@@ -527,10 +631,11 @@ async def payment_stats_button(message: Message):
     if not is_admin(message.from_user.id): return
     stats = get_payment_stats(message.from_user.id)
     text = f"{EMOJI['stats']} <b>Статистика оплат</b>\n{format_divider()}{EMOJI['user']} <b>Пользователи:</b>\n• Всего в системе: <b>{stats['total_users']}</b>\n\n{EMOJI['money']} <b>Платежи:</b>\n• Всего подтверждено: <b>{stats['confirmed']}</b>\n• Ожидают подтверждения: <b>{stats['pending']}</b>\n• За текущий месяц: <b>{stats['month_payments']}</b>\n"
+    if stats['paid_ahead'] > 0: text += f"• Оплачено наперед: <b>{stats['paid_ahead']}</b>\n"
     if stats['month_amount'] > 0: text += f"• Сумма за месяц: <b>{stats['month_amount']:.2f} ₽</b>\n"
     if stats['overdue'] > 0: text += f"{format_divider()}\n{EMOJI['alert']} Просроченных: <b>{stats['overdue']}</b>\n"
     text += f"{format_divider()}\n{EMOJI['stats']} <b>Аналитика:</b>\n"
-    if stats['total_users'] > 0: text += f"{format_divider()}• Оплатили в этом месяце: <b>{(stats['month_payments'] / stats['total_users'] * 100):.1f}%</b>\n"
+    if stats['total_users'] > 0: text += f"{format_divider()}• Закрыли месяц (вкл. наперед): <b>{(stats['covered_this_month'] / stats['total_users'] * 100):.1f}%</b>\n"
     if stats['confirmed'] + stats['pending'] > 0: text += f"{format_divider()}• Успешность платежей: <b>{(stats['confirmed'] / (stats['confirmed'] + stats['pending']) * 100):.1f}%</b>\n"
     await message.answer(text, parse_mode='HTML')
 
@@ -550,14 +655,10 @@ async def remove_user_button(message: Message, state: FSMContext):
 @dp.message(F.text == f"{EMOJI['search']} Неоплатившие")
 async def unpaid_users_button(message: Message):
     if not is_admin(message.from_user.id): return
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('''SELECT DISTINCT u.user_id FROM user_admin_links u LEFT JOIN payments p ON u.user_id = p.user_id AND u.admin_id = p.admin_id AND p.payment_date >= ? AND p.confirmed = TRUE WHERE u.admin_id = ? AND p.user_id IS NULL ORDER BY u.user_id''', (datetime.now().replace(day=1), message.from_user.id))
-    unpaid_users = cursor.fetchall()
-    conn.close()
-    if not unpaid_users: return await message.answer(f"{EMOJI['success']} Все пользователи оплатили в этом месяце!")
+    unpaid_users = get_unpaid_user_ids(message.from_user.id)
+    if not unpaid_users: return await message.answer(f"{EMOJI['success']} Все пользователи оплатили в этом месяце (или оплатили наперед)!")
     text = f"{EMOJI['search']} <b>Не оплатили в {datetime.now().strftime('%B %Y')}:</b>\n{format_divider()}"
-    for i, (uid,) in enumerate(unpaid_users, 1):
+    for i, uid in enumerate(unpaid_users, 1):
         try: u = await bot.get_chat(uid); text += f"{i}. {format_user_info(uid, u.full_name, u.username)}\n\n"
         except: text += f"{i}. {EMOJI['user']} Недоступен (ID: <code>{uid}</code>)\n\n"
     await message.answer(text, parse_mode='HTML')
@@ -565,18 +666,18 @@ async def unpaid_users_button(message: Message):
 @dp.message(F.text == f"{EMOJI['alert']} Просроченные")
 async def overdue_payments_button(message: Message):
     if not is_admin(message.from_user.id): return
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute('SELECT DISTINCT user_id, due_date FROM pending_payments WHERE admin_id = ? AND due_date <= ? ORDER BY due_date', (message.from_user.id, datetime.now()))
-    overdue = cursor.fetchall()
-    conn.close()
+    now = datetime.now()
+    overdue = get_overdue_pending_payments(message.from_user.id, now)
     if not overdue: return await message.answer(f"{EMOJI['success']} Нет просроченных платежей!")
     text = f"{EMOJI['alert']} <b>Просроченные платежи:</b>\n{format_divider()}"
     for uid, due_date in overdue:
         try: u = await bot.get_chat(uid); name, uname = u.full_name, u.username
         except: name, uname = "Недоступен", None
-        days_overdue = (datetime.now() - datetime.fromisoformat(due_date.replace('Z', '+00:00') if 'Z' in due_date else due_date)).days
-        text += f"{format_user_info(uid, name, uname)}\n{EMOJI['clock']} Просрочка: <b>{days_overdue} дн.</b>\n\n"
+        delta = now - parse_db_datetime(due_date)
+        days_overdue = delta.days
+        hours_overdue = max(0, int(delta.total_seconds() // 3600))
+        delay_str = f"{days_overdue} дн." if days_overdue >= 1 else f"{hours_overdue} ч."
+        text += f"{format_user_info(uid, name, uname)}\n{EMOJI['clock']} Просрочка: <b>{delay_str}</b>\n\n"
     await message.answer(text, parse_mode='HTML')
 
 @dp.message(F.text == f"{EMOJI['check']} Подтвердить оплаты")
@@ -771,6 +872,20 @@ async def user_payment_stats_callback(callback: CallbackQuery):
         
     await callback.message.edit_text(text, reply_markup=get_user_stats_back_keyboard(user_id), parse_mode='HTML')
 
+def save_pending_payment(user_id: int, admin_id: int, message_id: int, now: Optional[datetime] = None):
+    now = now or datetime.now()
+    due_date_str = (now + timedelta(days=PAYMENT_TIMEOUT_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+    created_at_str = now.strftime('%Y-%m-%d %H:%M:%S')
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute('DELETE FROM pending_payments WHERE user_id = ? AND admin_id = ?', (user_id, admin_id))
+    cursor.execute(
+        'INSERT INTO pending_payments (user_id, admin_id, message_id, due_date, created_at, admin_notified, notified_at) VALUES (?, ?, ?, ?, ?, 0, NULL)',
+        (user_id, admin_id, message_id, due_date_str, created_at_str),
+    )
+    conn.commit()
+    conn.close()
+
 @dp.callback_query(F.data.startswith("send_reminder_now_"))
 async def send_reminder_now_callback(callback: CallbackQuery):
     if not is_admin(callback.from_user.id): return
@@ -792,17 +907,13 @@ async def send_reminder_now_callback(callback: CallbackQuery):
         msg = default_msg
         
     try:
+        now = datetime.now()
         admin_alias, _, _ = get_admin_settings(admin_id)
         keyboard = get_payment_confirmation_keyboard(admin_id)
-        text = f"{EMOJI['money']} <b>Напоминание об оплате!</b>\n{format_divider()}{escape_html(msg)}\n\n{EMOJI['admin']} От: <b>{escape_html(admin_alias)}</b>\n{EMOJI['clock']} Время: <b>{format_date(datetime.now())}</b>"
+        text = f"{EMOJI['money']} <b>Напоминание об оплате!</b>\n{format_divider()}{escape_html(msg)}\n\n{EMOJI['admin']} От: <b>{escape_html(admin_alias)}</b>\n{EMOJI['clock']} Время: <b>{format_date(now)}</b>"
         sent_msg = await bot.send_message(user_id, text, reply_markup=keyboard, parse_mode='HTML')
         
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        due_date = datetime.now() + timedelta(days=PAYMENT_TIMEOUT_DAYS)
-        cursor.execute('INSERT INTO pending_payments (user_id, admin_id, message_id, due_date) VALUES (?, ?, ?, ?)', (user_id, admin_id, sent_msg.message_id, due_date))
-        conn.commit()
-        conn.close()
+        save_pending_payment(user_id, admin_id, sent_msg.message_id, now=now)
         
         await callback.answer(f"{EMOJI['success']} Напоминание успешно отправлено!", show_alert=True)
     except Exception as e:
@@ -1077,6 +1188,8 @@ async def process_advance_date(message: Message, state: FSMContext):
         conn = get_db_connection()
         cursor = conn.cursor()
         cursor.execute("UPDATE user_admin_links SET paid_until=? WHERE user_id=? AND admin_id=?", (d.strftime("%Y-%m-%d"), uid, aid))
+        if d.date() > datetime.now().date():
+            cursor.execute("DELETE FROM pending_payments WHERE user_id=? AND admin_id=?", (uid, aid))
         conn.commit()
         conn.close()
         await state.clear()
@@ -1249,26 +1362,144 @@ async def send_payment_reminder(user_id: int, admin_id: int, message_text: str):
             paid_until_date = datetime.strptime(res[0], "%Y-%m-%d").date()
             if datetime.now().date() < paid_until_date: return
         
-        text = f"{EMOJI['money']} <b>Напоминание об оплате!</b>\n{format_divider()}{escape_html(message_text)}\n\n{EMOJI['admin']} От: <b>{escape_html(admin_alias)}</b>\n{EMOJI['clock']} Время: <b>{format_date(datetime.now())}</b>"
+        now = datetime.now()
+        text = f"{EMOJI['money']} <b>Напоминание об оплате!</b>\n{format_divider()}{escape_html(message_text)}\n\n{EMOJI['admin']} От: <b>{escape_html(admin_alias)}</b>\n{EMOJI['clock']} Время: <b>{format_date(now)}</b>"
         sent_msg = await bot.send_message(user_id, text, reply_markup=keyboard, parse_mode='HTML')
         
+        save_pending_payment(user_id, admin_id, sent_msg.message_id, now=now)
+    except Exception as e: logging.error(f"Ошибка {e}")
+
+async def check_overdue_payments(now: Optional[datetime] = None) -> int:
+    now = now or datetime.now()
+    today_str = now.date().isoformat()
+    notified_count = 0
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        '''
+        SELECT id, user_id, admin_id, due_date, created_at
+        FROM pending_payments
+        WHERE COALESCE(admin_notified, 0) = 0
+        ORDER BY id ASC
+        '''
+    )
+    rows = cursor.fetchall()
+    conn.close()
+
+    for pending_id, uid, aid, due_date_raw, created_at_raw in rows:
+        try:
+            due_dt = parse_db_datetime(due_date_raw)
+        except ValueError:
+            conn = get_db_connection()
+            conn.execute('DELETE FROM pending_payments WHERE id = ?', (pending_id,))
+            conn.commit()
+            conn.close()
+            continue
+
+        if due_dt > now:
+            continue
+
         conn = get_db_connection()
         cursor = conn.cursor()
-        due_date = datetime.now() + timedelta(days=PAYMENT_TIMEOUT_DAYS)
-        cursor.execute('INSERT INTO pending_payments (user_id, admin_id, message_id, due_date) VALUES (?, ?, ?, ?)', (user_id, admin_id, sent_msg.message_id, due_date))
-        conn.commit()
+        cursor.execute('SELECT paid_until FROM user_admin_links WHERE user_id = ? AND admin_id = ?', (uid, aid))
+        link = cursor.fetchone()
+        if not link:
+            cursor.execute('DELETE FROM pending_payments WHERE id = ?', (pending_id,))
+            conn.commit()
+            conn.close()
+            continue
+
+        paid_until = link[0]
+        if paid_until and str(paid_until)[:10] > today_str:
+            cursor.execute('DELETE FROM pending_payments WHERE id = ?', (pending_id,))
+            conn.commit()
+            conn.close()
+            continue
+
+        created_date = str(created_at_raw)[:10]
+        cursor.execute(
+            '''
+            SELECT 1 FROM payments
+            WHERE user_id = ? AND admin_id = ? AND confirmed = TRUE
+              AND SUBSTR(payment_date, 1, 10) >= ?
+            LIMIT 1
+            ''',
+            (uid, aid, created_date),
+        )
+        if cursor.fetchone():
+            cursor.execute('DELETE FROM pending_payments WHERE id = ?', (pending_id,))
+            conn.commit()
+            conn.close()
+            continue
+
+        cursor.execute(
+            'SELECT 1 FROM payments WHERE user_id = ? AND admin_id = ? AND confirmed = FALSE LIMIT 1',
+            (uid, aid),
+        )
+        has_unconfirmed = cursor.fetchone() is not None
         conn.close()
-    except Exception as e: logging.error(f"Ошибка {e}")
+
+        try:
+            u = await bot.get_chat(uid)
+            name, uname = u.full_name or "Без имени", u.username
+        except Exception:
+            name, uname = "Недоступен", None
+
+        delta = now - due_dt
+        delay_str = f"{delta.days} дн." if delta.days >= 1 else f"{max(0, int(delta.total_seconds() // 3600))} ч."
+        status_line = (
+            f"{EMOJI['loading']} Пользователь нажал «Оплатил», платеж ждёт подтверждения."
+            if has_unconfirmed
+            else f"{EMOJI['error']} Пользователь ещё не подтвердил оплату."
+        )
+        text = (
+            f"{EMOJI['alert']} <b>Просрочка платежа!</b>\n"
+            f"{format_divider()}"
+            f"{format_user_info(uid, name, uname)}\n\n"
+            f"{EMOJI['clock']} Срок оплаты истёк: <b>{format_date(due_dt)}</b> (просрочка: <b>{delay_str}</b>)\n\n"
+            f"{status_line}"
+        )
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(text=f"{EMOJI['chat']} Начать чат", callback_data=f"start_chat_{uid}"),
+                    InlineKeyboardButton(text=f"{EMOJI['bell']} Напомнить ещё раз", callback_data=f"send_reminder_now_{uid}"),
+                ]
+            ]
+        )
+
+        notified_at_str = now.strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            await bot.send_message(aid, text, reply_markup=keyboard, parse_mode='HTML')
+            conn = get_db_connection()
+            conn.execute('UPDATE pending_payments SET admin_notified = 1, notified_at = ? WHERE id = ?', (notified_at_str, pending_id))
+            conn.commit()
+            conn.close()
+            notified_count += 1
+        except (TelegramForbiddenError, TelegramBadRequest) as e:
+            logging.warning(f"Не удалось отправить уведомление о просрочке админу {aid}: {e}")
+            conn = get_db_connection()
+            conn.execute('UPDATE pending_payments SET admin_notified = 1, notified_at = ? WHERE id = ?', (notified_at_str, pending_id))
+            conn.commit()
+            conn.close()
+        except Exception as e:
+            logging.error(f"Ошибка отправки уведомления о просрочке админу {aid}: {e}")
+
+    return notified_count
 
 @dp.callback_query(F.data.startswith("paid_"))
 async def payment_confirmation(callback: CallbackQuery):
     admin_id = int(callback.data.split("_")[1])
     user_id = callback.from_user.id
+    today_str = datetime.now().date().isoformat()
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("SELECT COUNT(*) FROM payments WHERE user_id=? AND admin_id=? AND DATE(payment_date)=DATE('now') AND confirmed=FALSE", (user_id, admin_id))
-    if cursor.fetchone()[0] > 0: return await callback.answer(f"{EMOJI['warning']} Уже отправлено.", show_alert=True)
-    cursor.execute("INSERT INTO payments (user_id, admin_id, payment_date, confirmed) VALUES (?, ?, DATE('now'), FALSE)", (user_id, admin_id))
+    cursor.execute("SELECT COUNT(*) FROM payments WHERE user_id=? AND admin_id=? AND confirmed=FALSE", (user_id, admin_id))
+    if cursor.fetchone()[0] > 0:
+        conn.close()
+        return await callback.answer(f"{EMOJI['warning']} Уже отправлено.", show_alert=True)
+    cursor.execute("INSERT INTO payments (user_id, admin_id, payment_date, confirmed) VALUES (?, ?, ?, FALSE)", (user_id, admin_id, today_str))
     conn.commit()
     conn.close()
     await callback.message.edit_reply_markup()
@@ -1294,8 +1525,12 @@ async def confirm_payment(callback: CallbackQuery):
     user_id = int(callback.data.split("_")[1])
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("UPDATE payments SET confirmed = TRUE WHERE user_id=? AND admin_id=? AND confirmed=FALSE AND DATE(payment_date)=DATE('now')", (user_id, callback.from_user.id))
-    if cursor.rowcount == 0: return await callback.answer("Уже обработано.", show_alert=True)
+    cursor.execute("SELECT id FROM payments WHERE user_id=? AND admin_id=? AND confirmed=FALSE ORDER BY id DESC LIMIT 1", (user_id, callback.from_user.id))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return await callback.answer("Уже обработано.", show_alert=True)
+    cursor.execute("UPDATE payments SET confirmed = TRUE WHERE id=?", (row[0],))
     cursor.execute("DELETE FROM pending_payments WHERE user_id=? AND admin_id=?", (user_id, callback.from_user.id))
     conn.commit()
     conn.close()
@@ -1310,7 +1545,12 @@ async def reject_payment(callback: CallbackQuery):
     user_id = int(callback.data.split("_")[1])
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute("DELETE FROM payments WHERE user_id=? AND admin_id=? AND confirmed=FALSE AND DATE(payment_date)=DATE('now')", (user_id, callback.from_user.id))
+    cursor.execute("SELECT id FROM payments WHERE user_id=? AND admin_id=? AND confirmed=FALSE ORDER BY id DESC LIMIT 1", (user_id, callback.from_user.id))
+    row = cursor.fetchone()
+    if not row:
+        conn.close()
+        return await callback.answer("Уже обработано.", show_alert=True)
+    cursor.execute("DELETE FROM payments WHERE id=?", (row[0],))
     conn.commit()
     conn.close()
     await callback.message.edit_text(callback.message.html_text + f"\n\n{EMOJI['error']} <b>ОТКЛОНЕН</b>", parse_mode='HTML')
@@ -1386,6 +1626,7 @@ async def main():
             scheduler.add_job(send_payment_reminder, CronTrigger(day=day, hour=h, minute=m), args=[uid, aid, msg], id=f"payment_{uid}_{aid}", replace_existing=True)
         except: pass
     conn.close()
+    scheduler.add_job(check_overdue_payments, IntervalTrigger(minutes=1), id="check_overdue_payments", replace_existing=True)
     scheduler.start()
     await setup_bot_commands()
     await dp.start_polling(bot)
